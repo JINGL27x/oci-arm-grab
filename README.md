@@ -41,6 +41,27 @@ Run workflow 时勾上 **test_notify**,它会伪造一份成功结果,只跑 Iss
 
 定时已经默认开着,不用再操作。
 
+### 4. 配接力令牌(强烈建议)
+
+**GitHub 的定时器 2026-11 期间掉单严重**——有人实测 10 分钟粒度的 cron 掉单率约 97%,
+配了每天 144 次,77 小时里只跑了 15 次;而且掉单是静默的,不报错、不留记录。
+所以光靠 cron,可能一天只跑几次。
+
+对策是让工作流**自己预约下一次**:每次运行一开始就把下一次排进队列,上家跑完下家立刻接上,
+形成一条不依赖 GitHub 定时的接力链。需要加一个 `PAT_DISPATCH`:
+
+1. 打开 https://github.com/settings/personal-access-tokens/new
+2. Token name 填 `oci-arm-grab-dispatch`
+3. Expiration 选 **90 天**(到期前要重新生成,否则接力会断)
+4. Repository access → **Only select repositories** → 只勾 `oci-arm-grab`
+5. Permissions → Repository permissions → **Actions: Read and write**(只需要这一项)
+6. Generate token,复制 `github_pat_...` 那串
+7. 仓库 → Settings → Secrets and variables → Actions → New repository secret
+   名字填 `PAT_DISPATCH`,值粘贴进去
+
+没有这个 secret 也能跑,只是退化成"只靠 GitHub 定时",覆盖会很稀。
+接力断了也不怕:GitHub 定时偶尔总会触发一次,那一跑就把链条重新接上。
+
 ## 抢到之后
 
 - 仓库里会出现 Issue **「抢到了」**,里面是公网 IP 和一条现成的 ssh 命令。

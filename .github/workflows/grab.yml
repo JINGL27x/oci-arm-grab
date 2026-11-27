@@ -29,6 +29,27 @@ jobs:
     env:
       TZ: Asia/Shanghai
     steps:
+      - name: 预约下一次运行(自触发接力)
+        # GitHub 的定时器目前掉单严重,靠这个接力绕过它。
+        # 每次运行一开始就把下一次排进队列,上家跑完下家立刻接上,形成连续覆盖。
+        # 没配 PAT_DISPATCH 就自动跳过(退化成只能靠 GitHub 定时)。
+        if: secrets.PAT_DISPATCH != ''
+        env:
+          GH_TOKEN: ${{ secrets.PAT_DISPATCH }}
+        run: |
+          set -uo pipefail
+          for i in 1 2 3; do
+            if gh api --method POST \
+                 "repos/${GITHUB_REPOSITORY}/actions/workflows/grab.yml/dispatches" \
+                 -f ref=main >/dev/null 2>&1; then
+              echo "已预约下一次运行,接力链没断"
+              exit 0
+            fi
+            echo "预约失败(第 $i 次),5 秒后重试"
+            sleep 5
+          done
+          echo "::warning::预约下一次失败,接力断了,只能等 GitHub 定时(目前不太可靠)"
+
       - name: 拉代码
         uses: actions/checkout@v4
 
