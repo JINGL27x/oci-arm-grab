@@ -21,7 +21,6 @@ jobs:
     timeout-minutes: 12
     env:
       TZ: Asia/Shanghai
-      OCI_SSH_PUB_PATH: ${{ runner.temp }}/ssh_authorized.pub
     steps:
       - name: 拉代码
         uses: actions/checkout@v4
@@ -53,12 +52,15 @@ jobs:
           printf '%s\n' "$OCI_CONFIG" | tr -d '\r' | sed '/^[[:space:]]*key_file[[:space:]]*=/d' > "$HOME/.oci/config"
           printf 'key_file=%s\n' "$HOME/.oci/oci_api_key.pem" >> "$HOME/.oci/config"
           printf '%s\n' "$OCI_KEY" | tr -d '\r' > "$HOME/.oci/oci_api_key.pem"
-          printf '%s\n' "$SSH_PUB" | tr -d '\r' > "$OCI_SSH_PUB_PATH"
-          chmod 600 "$HOME/.oci/oci_api_key.pem" "$OCI_SSH_PUB_PATH"
+
+          PUB="$RUNNER_TEMP/ssh_authorized.pub"
+          printf '%s\n' "$SSH_PUB" | tr -d '\r' > "$PUB"
+          chmod 600 "$HOME/.oci/oci_api_key.pem" "$PUB"
+          echo "OCI_SSH_PUB_PATH=$PUB" >> "$GITHUB_ENV"
 
           echo "config 行数: $(wc -l < "$HOME/.oci/config")"
           echo "私钥首行: $(head -1 "$HOME/.oci/oci_api_key.pem")"
-          echo "公钥前缀: $(cut -c1-16 "$OCI_SSH_PUB_PATH")..."
+          echo "公钥前缀: $(cut -c1-16 "$PUB")..."
 
       - name: 跑一次抢机
         run: python grab_once.py
