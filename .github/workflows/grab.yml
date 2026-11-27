@@ -2,9 +2,15 @@ name: 甲骨文免费 ARM 抢机
 
 on:
   schedule:
-    # 每 10 分钟一次(GitHub 实际会延迟几分钟,属正常)
+    # 每 10 分钟触发一次。GitHub cron 最小粒度就是 5 分钟,写 */2 也不会真的 2 分钟跑一次,
+    # 所以改成"一次运行内部连打 5 轮、每轮间隔 2 分钟",抢机频率才是真的 2 分钟。
     - cron: "*/10 * * * *"
   workflow_dispatch:
+    inputs:
+      test_notify:
+        description: "测试用:伪造一次成功,验证 Issue 和自动停用(不会创建实例)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,7 +24,7 @@ concurrency:
 jobs:
   grab:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 20
     env:
       TZ: Asia/Shanghai
     steps:
@@ -62,8 +68,23 @@ jobs:
           echo "私钥首行: $(head -1 "$HOME/.oci/oci_api_key.pem")"
           echo "公钥前缀: $(cut -c1-16 "$PUB")..."
 
-      - name: 跑一次抢机
+      - name: 跑一次抢机(内部每 2 分钟一轮,连打 5 轮)
+        if: inputs.test_notify != true
         run: python grab_once.py
+
+      - name: 伪造一份成功结果(仅测试用)
+        if: inputs.test_notify == true
+        run: |
+          echo "::warning::测试模式:不会创建实例,只验证 Issue 和自动停用"
+          printf '%s\n' \
+            "INSTANCE_ID=ocid1.instance.oc1..test-only" \
+            "DISPLAY_NAME=arm-main" \
+            "SHAPE=VM.Standard.A1.Flex" \
+            "SPEC=2 OCPU / 12 GB" \
+            "AD=test:US-ASHBURN-AD-1" \
+            "STATE=RUNNING" \
+            "PUBLIC_IP=203.0.113.10" > result.txt
+          cat result.txt
 
       - name: 抢到了就开 Issue 并停用本工作流
         if: hashFiles('result.txt') != ''

@@ -4,7 +4,8 @@
 
 和桌面版的区别:跑一次就退出,不循环、不等下一轮。
   - 账户里已有 A1 实例(含创建中)  -> 打印状态,退出,不重复抢
-  - 没有                            -> 3 个可用性域 × 2 种规格,各尝试一次
+  - 没有                            -> 3 个可用性域 × 2 种规格各打一次,
+                                       然后每 2 分钟重来,一次运行连打 5 轮(≈10 分钟)
   - 抢到                            -> 等开机、取公网 IP,写入 result.txt 供 workflow 开 Issue
   - 全都没容量                      -> 打印原因,exit 0(下一轮由 GitHub 定时触发)
 
@@ -27,6 +28,9 @@ SPECS = [(2, 12), (1, 6)]          # (OCPU, 内存 GB),先大后小
 BOOT_VOLUME_GB = 200               # 免费存储上限,别调大
 INSTANCE_NAME = "arm-main"
 ATTEMPT_GAP_SECONDS = 20           # 两次尝试之间的间隔
+ROUND_GAP_SECONDS = 120            # 每一轮开始的间隔(要的 2 分钟频率)
+MAX_ROUNDS = 5                     # 一次运行最多打几轮(5 × 2 分钟 ≈ 10 分钟)
+MAX_RUNTIME_SECONDS = 570          # 时间预算,超了就不再开新一轮(防止 job 超时被杀)
 WAIT_RUNNING_ROUNDS = 20           # 等开机:20 × 15 秒 = 5 分钟
 RESULT_FILE = os.environ.get("RESULT_FILE", "result.txt")
 
@@ -168,6 +172,39 @@ def report_success(compute, vn, compartment_id, inst, ad, ocpus, mem):
     log(f"    结果已写入 {RESULT_FILE}")
 
 
+def launch_once(compute, compartment_id, ad, ocpus, mem,
+                image_id, subnet_id, ssh_key):
+    """打一发创建请求。返回 ('ok', 实例) / ('stop', None) / ('retry', None)。"""
+    try:
+        resp = compute.launch_instance(oci.core.models.LaunchInstanceDetails(
+            compartment_id=compartment_id,
+            availability_domain=ad,
+            shape=SHAPE,
+            shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
+                ocpus=ocpus, memory_in_gbs=mem),
+            source_details=oci.core.models.InstanceSourceViaImageDetails(
+                image_id=image_id,
+                boot_volume_size_in_gbs=BOOT_VOLUME_GB),
+            create_vnic_details=oci.core.models.CreateVnicDetails(
+                subnet_id=subnet_id, assign_public_ip=True),
+            metadata={"ssh_authorized_keys": ssh_key},
+            display_name=INSTANCE_NAME))
+        return "ok", resp.data
+    except oci.exceptions.ServiceError as e:
+        if e.code in ("LimitExceeded", "QuotaExceeded"):
+            log(f"    额度已满({e.code}):可能已有实例或免费额度用尽")
+            return "stop", None
+        if is_fatal(e):
+            die_config(f"创建请求被拒({e.status} {e.code}):{e.message}")
+        log(f"    没容量({e.code})")
+        return "retry", None
+    except (oci.exceptions.RequestException,
+            oci.exceptions.ConnectTimeout,
+            oci.exceptions.ReadTimeout) as e:
+        log(f"    网络异常({type(e).__name__}),这一发没打中")
+        return "retry", None
+
+
 def main():
     config_path = os.path.expanduser(
         os.environ.get("OCI_CONFIG_FILE", "~/.oci/config"))
@@ -238,55 +275,46 @@ def main():
         return EXIT_OK
 
     log(f"可用性域:{', '.join(ads)}")
-    log(f"开始 {len(ads) * len(SPECS)} 次尝试(每个 AD × 每种规格各一次)")
+    log(f"每轮 {len(ads) * len(SPECS)} 发(AD × 规格各一次),"
+        f"每 {ROUND_GAP_SECONDS} 秒一轮,本次最多 {MAX_ROUNDS} 轮")
 
-    # ---------- 3. 各试一次 ----------
-    attempt = 0
-    total = len(ads) * len(SPECS)
-    for ocpus, mem in SPECS:
-        for ad in ads:
-            attempt += 1
-            log(f"[{attempt}/{total}] {ad} · {ocpus} 核 {mem} GB")
-            try:
-                resp = compute.launch_instance(oci.core.models.LaunchInstanceDetails(
-                    compartment_id=compartment_id,
-                    availability_domain=ad,
-                    shape=SHAPE,
-                    shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-                        ocpus=ocpus, memory_in_gbs=mem),
-                    source_details=oci.core.models.InstanceSourceViaImageDetails(
-                        image_id=image_id,
-                        boot_volume_size_in_gbs=BOOT_VOLUME_GB),
-                    create_vnic_details=oci.core.models.CreateVnicDetails(
-                        subnet_id=subnet_id, assign_public_ip=True),
-                    metadata={"ssh_authorized_keys": ssh_key},
-                    display_name=INSTANCE_NAME))
-            except oci.exceptions.ServiceError as e:
-                if e.code in ("LimitExceeded", "QuotaExceeded"):
-                    log(f"    额度已满({e.code}):可能已有实例或免费额度用尽")
+    # ---------- 3. 一轮一轮打 ----------
+    started = time.monotonic()
+    for round_no in range(1, MAX_ROUNDS + 1):
+        if round_no > 1 and time.monotonic() - started > MAX_RUNTIME_SECONDS:
+            log(f"已经跑了 {int(time.monotonic() - started)} 秒,到时间预算,收工")
+            break
+
+        round_start = time.monotonic()
+        log(f"===== 第 {round_no}/{MAX_ROUNDS} 轮 =====")
+
+        attempt = 0
+        total = len(ads) * len(SPECS)
+        for ocpus, mem in SPECS:
+            for ad in ads:
+                attempt += 1
+                log(f"[{round_no}-{attempt}/{total}] {ad} · {ocpus} 核 {mem} GB")
+                status, inst = launch_once(compute, compartment_id, ad, ocpus, mem,
+                                           image_id, subnet_id, ssh_key)
+                if status == "ok":
+                    log(f"    抢到了!实例 {inst.display_name} · {inst.lifecycle_state}")
+                    log(f"    实例 OCID:{inst.id}")
+                    report_success(compute, vn, compartment_id, inst, ad, ocpus, mem)
+                    return EXIT_OK
+                if status == "stop":
                     log("    本次停止,不继续试。去控制台确认一下")
                     return EXIT_OK
-                if is_fatal(e):
-                    die_config(f"创建请求被拒({e.status} {e.code}):{e.message}")
-                log(f"    没容量({e.code})")
                 if attempt < total:
                     time.sleep(ATTEMPT_GAP_SECONDS)
-                continue
-            except (oci.exceptions.RequestException,
-                    oci.exceptions.ConnectTimeout,
-                    oci.exceptions.ReadTimeout) as e:
-                log(f"    网络异常({type(e).__name__}),这一发没打中")
-                if attempt < total:
-                    time.sleep(ATTEMPT_GAP_SECONDS)
-                continue
 
-            inst = resp.data
-            log(f"    抢到了!实例 {inst.display_name} · {inst.lifecycle_state}")
-            log(f"    实例 OCID:{inst.id}")
-            report_success(compute, vn, compartment_id, inst, ad, ocpus, mem)
-            return EXIT_OK
+        if round_no == MAX_ROUNDS:
+            break
+        elapsed = time.monotonic() - round_start
+        wait = int(max(0, ROUND_GAP_SECONDS - elapsed))
+        log(f"第 {round_no} 轮全没容量,{wait} 秒后进下一轮")
+        time.sleep(wait)
 
-    log(f"{total} 次都没容量,本次结束(exit 0),等下一轮")
+    log("本次运行结束(exit 0),等下一次定时")
     return EXIT_OK
 
 
