@@ -1,0 +1,120 @@
+name: 甲骨文免费 ARM 抢机
+
+on:
+  schedule:
+    # 每 10 分钟一次(GitHub 实际会延迟几分钟,属正常)
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+  actions: write
+
+concurrency:
+  group: oci-arm-grab
+  cancel-in-progress: false
+
+jobs:
+  grab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      TZ: Asia/Shanghai
+      OCI_SSH_PUB_PATH: ${{ runner.temp }}/ssh_authorized.pub
+    steps:
+      - name: 拉代码
+        uses: actions/checkout@v4
+
+      - name: 装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 装 OCI SDK
+        run: pip install -r requirements.txt
+
+      - name: 从 Secrets 还原 OCI 凭据
+        env:
+          OCI_CONFIG: ${{ secrets.OCI_CONFIG }}
+          OCI_KEY: ${{ secrets.OCI_KEY }}
+          SSH_PUB: ${{ secrets.SSH_PUB }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          if [ -z "${OCI_CONFIG:-}" ] || [ -z "${OCI_KEY:-}" ] || [ -z "${SSH_PUB:-}" ]; then
+            echo "::error::Secrets 没填全,需要 OCI_CONFIG / OCI_KEY / SSH_PUB 三项"
+            exit 1
+          fi
+
+          mkdir -p "$HOME/.oci"
+          printf '%s\n' "$OCI_CONFIG" | tr -d '\r' | sed '/^[[:space:]]*key_file[[:space:]]*=/d' > "$HOME/.oci/config"
+          printf 'key_file=%s\n' "$HOME/.oci/oci_api_key.pem" >> "$HOME/.oci/config"
+          printf '%s\n' "$OCI_KEY" | tr -d '\r' > "$HOME/.oci/oci_api_key.pem"
+          printf '%s\n' "$SSH_PUB" | tr -d '\r' > "$OCI_SSH_PUB_PATH"
+          chmod 600 "$HOME/.oci/oci_api_key.pem" "$OCI_SSH_PUB_PATH"
+
+          echo "config 行数: $(wc -l < "$HOME/.oci/config")"
+          echo "私钥首行: $(head -1 "$HOME/.oci/oci_api_key.pem")"
+          echo "公钥前缀: $(cut -c1-16 "$OCI_SSH_PUB_PATH")..."
+
+      - name: 跑一次抢机
+        run: python grab_once.py
+
+      - name: 抢到了就开 Issue 并停用本工作流
+        if: hashFiles('result.txt') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          IP="$(sed -n 's/^PUBLIC_IP=//p' result.txt | head -1)"
+          SPEC="$(sed -n 's/^SPEC=//p' result.txt | head -1)"
+          AD="$(sed -n 's/^AD=//p' result.txt | head -1)"
+
+          {
+            echo "抢到了。公网 IP:**${IP:-还没分配,去控制台看}**"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 规格 | ${SPEC} |"
+            echo "| 可用性域 | ${AD} |"
+            echo "| 实例名 | arm-main |"
+            echo "| 时间 | $(date '+%Y-%m-%d %H:%M:%S %Z') |"
+            echo ""
+            echo "登录:"
+            echo '```bash'
+            echo "ssh -i vm_key ubuntu@${IP:-<公网IP>}"
+            echo '```'
+            echo ""
+            echo "---"
+            echo "> 本仓库是公共仓库,这个 Issue 和运行日志都对外可见。"
+            echo "> 拿到 IP 后建议把仓库转为私有:\`gh repo edit --visibility private\`"
+            echo "> 本工作流已自动停用,转私有后不会再消耗 Actions 分钟数。"
+          } > issue-body.md
+
+          gh issue create --title "抢到了" --body-file issue-body.md
+
+          if gh api --method PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/grab.yml/disable"; then
+            echo "已停用本工作流,不会重复抢"
+          else
+            echo "::warning::自动停用失败,请到 Actions 页面手动停用"
+          fi
+
+      - name: 写入运行摘要
+        if: always()
+        run: |
+          {
+            echo "### 本次结果"
+            echo ""
+            if [ -f result.txt ]; then
+              echo '```'
+              cat result.txt
+              echo '```'
+            elif [ "${{ job.status }}" = "success" ]; then
+              echo "没抢到容量,等下一轮(正常结束)。"
+            else
+              echo "脚本异常退出,看上面的日志。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

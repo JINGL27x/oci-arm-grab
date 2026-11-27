@@ -1,0 +1,23 @@
+# ---- OCI 凭据:绝对不许进仓库 ----
+.oci/
+*.pem
+*.key
+config
+config.tmp
+*.pub
+ssh.pub
+
+# ---- 本地令牌 ----
+gh_token.txt
+*.token
+
+# ---- 运行产物 ----
+result.txt
+ip.txt
+grab.log
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
