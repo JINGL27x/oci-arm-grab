@@ -33,11 +33,14 @@ jobs:
         # GitHub 的定时器目前掉单严重,靠这个接力绕过它。
         # 每次运行一开始就把下一次排进队列,上家跑完下家立刻接上,形成连续覆盖。
         # 没配 PAT_DISPATCH 就自动跳过(退化成只能靠 GitHub 定时)。
-        if: secrets.PAT_DISPATCH != ''
         env:
           GH_TOKEN: ${{ secrets.PAT_DISPATCH }}
         run: |
           set -uo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "没配 PAT_DISPATCH,跳过接力,只能靠 GitHub 定时"
+            exit 0
+          fi
           for i in 1 2 3; do
             if gh api --method POST \
                  "repos/${GITHUB_REPOSITORY}/actions/workflows/grab.yml/dispatches" \
