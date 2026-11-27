@@ -150,6 +150,15 @@ jobs:
             echo "::warning::自动停用失败,请到 Actions 页面手动停用"
           fi
 
+          # 接力链在本次运行开始时已经预约了下一次,这里把它取消掉,免得抢到后还在空转
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs?status=queued&per_page=50" \
+            --jq '.workflow_runs[] | select(.path == ".github/workflows/grab.yml") | .id' \
+          | while read -r qid; do
+              if gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${qid}/cancel" >/dev/null 2>&1; then
+                echo "已取消排队中的运行 ${qid}"
+              fi
+            done
+
       - name: 写入运行摘要
         if: always()
         run: |
