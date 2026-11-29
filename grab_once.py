@@ -26,6 +26,8 @@ import oci
 SHAPE = "VM.Standard.A1.Flex"
 SPECS = [(2, 12), (1, 6)]          # (OCPU, 内存 GB),先大后小
 BOOT_VOLUME_GB = 200               # 免费存储上限,别调大
+FREE_BLOCK_STORAGE_GB = 200        # 始终免费块存储总量(引导卷也算在里面)
+MIN_BOOT_GB = 50                   # 再小就没法用了
 INSTANCE_NAME = "arm-main"
 ATTEMPT_GAP_SECONDS = 20           # 两次尝试之间的间隔
 ROUND_GAP_SECONDS = 120            # 每一轮开始的间隔(要的 2 分钟频率)
@@ -172,8 +174,24 @@ def report_success(compute, vn, compartment_id, inst, ad, ocpus, mem):
     log(f"    结果已写入 {RESULT_FILE}")
 
 
+def plan_boot_volume(bs, compartment_id):
+    """按免费存储额度算这次引导卷能开多大。超额就拒绝创建,绝不开出收费资源。"""
+    used = 0
+    for lister in (bs.list_boot_volumes, bs.list_volumes):
+        for v in oci.pagination.list_call_get_all_results(
+                lister, compartment_id=compartment_id).data:
+            if v.lifecycle_state not in ("TERMINATED", "TERMINATING"):
+                used += v.size_in_gbs
+    left = FREE_BLOCK_STORAGE_GB - used
+    log(f"块存储已用 {used} GB,免费额度还剩 {left} GB")
+    if left < MIN_BOOT_GB:
+        die_config(f"免费存储额度只剩 {left} GB,不够开机。为免产生费用,拒绝创建,"
+                   f"请先去控制台清理没用的磁盘")
+    return min(BOOT_VOLUME_GB, left)
+
+
 def launch_once(compute, compartment_id, ad, ocpus, mem,
-                image_id, subnet_id, ssh_key):
+                image_id, subnet_id, ssh_key, boot_gb):
     """打一发创建请求。返回 ('ok', 实例) / ('stop', None) / ('retry', None)。"""
     try:
         resp = compute.launch_instance(oci.core.models.LaunchInstanceDetails(
@@ -184,7 +202,7 @@ def launch_once(compute, compartment_id, ad, ocpus, mem,
                 ocpus=ocpus, memory_in_gbs=mem),
             source_details=oci.core.models.InstanceSourceViaImageDetails(
                 image_id=image_id,
-                boot_volume_size_in_gbs=BOOT_VOLUME_GB),
+                boot_volume_size_in_gbs=boot_gb),
             create_vnic_details=oci.core.models.CreateVnicDetails(
                 subnet_id=subnet_id, assign_public_ip=True),
             metadata={"ssh_authorized_keys": ssh_key},
@@ -235,6 +253,7 @@ def main():
     identity = oci.identity.IdentityClient(cfg)
     compute = oci.core.ComputeClient(cfg)
     vn = oci.core.VirtualNetworkClient(cfg)
+    bs = oci.core.BlockstorageClient(cfg)
 
     # ---------- 1. 先看有没有 A1 实例 ----------
     try:
@@ -266,6 +285,7 @@ def main():
                identity.list_availability_domains(compartment_id).data]
         subnet_id = find_or_create_subnet(vn, compartment_id)
         image_id = find_ubuntu_image(compute, compartment_id)
+        boot_gb = plan_boot_volume(bs, compartment_id)
     except oci.exceptions.ServiceError as e:
         if is_fatal(e):
             die_config(f"准备网络/映像时被拒({e.status} {e.code}):{e.message}")
@@ -295,7 +315,7 @@ def main():
                 attempt += 1
                 log(f"[{round_no}-{attempt}/{total}] {ad} · {ocpus} 核 {mem} GB")
                 status, inst = launch_once(compute, compartment_id, ad, ocpus, mem,
-                                           image_id, subnet_id, ssh_key)
+                                           image_id, subnet_id, ssh_key, boot_gb)
                 if status == "ok":
                     log(f"    抢到了!实例 {inst.display_name} · {inst.lifecycle_state}")
                     log(f"    实例 OCID:{inst.id}")
